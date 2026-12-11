@@ -71,68 +71,111 @@ const DEFAULT_KNOWLEDGE_BASE = {
 // ============================================================================
 // SERVIÇO DE INTELIGÊNCIA ARTIFICIAL (GEMINI API + GOOGLE SEARCH GROUNDING)
 // ============================================================================
-const DEFAULT_GEMINI_API_KEY = "AQ.Ab8RN6Jfr3J0y5lmbG0JMBWfz1hlK1Claq6PTnxACZrau_YkyQ";
+const DEFAULT_GEMINI_API_KEY = "";
+const GEMINI_MODEL = "gemini-flash-latest";
 
-async function callGeminiAPI({ prompt, systemInstruction, useSearch = false, responseSchema = null, customApiKey = "" }) {
+async function callGeminiAPI({
+  prompt,
+  systemInstruction,
+  useSearch = false,
+  responseSchema = null,
+  customApiKey = "",
+}: {
+  prompt: string;
+  systemInstruction?: string;
+  useSearch?: boolean;
+  responseSchema?: any;
+  customApiKey?: string;
+}) {
   const apiKey = (customApiKey || DEFAULT_GEMINI_API_KEY).trim();
-  const modelsToTry = ["gemini-2.5-flash-lite", "gemini-2.5-flash"];
-  let lastError = null;
+  if (!apiKey) {
+    throw new Error("HTTP 401 - Chave de API n?o configurada.");
+  }
 
-  for (const model of modelsToTry) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent${apiKey ? `?key=${encodeURIComponent(apiKey)}` : ''}`;
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-goog-api-key": apiKey,
+  };
 
-    const payload = {
-      contents: [{ parts: [{ text: prompt }] }],
-      systemInstruction: systemInstruction ? { parts: [{ text: systemInstruction }] } : undefined,
+  const payload: any = {
+    contents: [
+      {
+        role: "user",
+        parts: [{ text: prompt }],
+      },
+    ],
+  };
+
+  if (systemInstruction) {
+    payload.systemInstruction = {
+      parts: [{ text: systemInstruction }],
     };
+  }
 
-    if (useSearch) {
-      payload.tools = [{ google_search: {} }];
-    }
+  if (useSearch) {
+    payload.tools = [{ google_search: {} }];
+  }
 
-    if (responseSchema && !useSearch) {
-      payload.generationConfig = {
-        responseMimeType: "application/json",
-        responseSchema: responseSchema
-      };
-    }
+  if (responseSchema) {
+    payload.generationConfig = {
+      responseMimeType: "application/json",
+      responseSchema,
+    };
+  }
 
-    let delay = 1000;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
+  let lastError: any = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+      });
 
-        if (!response.ok) {
-          const errBody = await response.text().catch(() => '');
-          throw new Error(`HTTP ${response.status}${errBody ? ` - ${errBody}` : ''}`);
-        }
-
-        const data = await response.json();
-        const candidate = data.candidates?.[0];
-        const text = candidate?.content?.parts?.[0]?.text || '';
-        const grounding = candidate?.groundingMetadata?.groundingAttributions || [];
-        return { text, grounding };
-      } catch (err) {
-        lastError = err;
-        const msg = String(err.message);
-        if (msg.includes('401') || msg.includes('403')) throw err;
-        if (msg.includes('429')) break; // Troca imediatamente para o próximo modelo com cota disponível
-        if (attempt === 0) {
-          await new Promise(res => setTimeout(res, delay));
-          delay *= 2;
-        }
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => "");
+        throw new Error(`HTTP ${res.status}${errBody ? ` - ${errBody}` : ""}`);
       }
+
+      const data = await res.json();
+      const candidate = data?.candidates?.[0];
+      const parts = candidate?.content?.parts || [];
+      const text = parts
+        .map((p: any) => p?.text || "")
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+
+      const groundingChunks = candidate?.groundingMetadata?.groundingChunks || [];
+      const grounding = groundingChunks
+        .map((chunk: any) => {
+          if (chunk?.web?.uri) {
+            return {
+              web: {
+                uri: chunk.web.uri,
+                title: chunk.web.title || chunk.web.uri,
+              },
+            };
+          }
+          return null;
+        })
+        .filter(Boolean);
+
+      return { text, grounding };
+    } catch (err: any) {
+      lastError = err;
+      const msg = String(err?.message || "");
+      if (msg.includes("HTTP 401") || msg.includes("HTTP 403") || msg.includes("HTTP 400")) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
     }
   }
 
-  throw lastError;
+  throw lastError || new Error("Falha ao consultar a API do Gemini.");
 }
 
-// Utilitário para extrair array JSON mesmo quando a resposta vem com markdown ```json ou texto explicativo
 function extractJsonArray(rawText) {
   if (!rawText) return [];
   const cleaned = rawText.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
